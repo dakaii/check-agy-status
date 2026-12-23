@@ -26,6 +26,15 @@ type StatusReport struct {
 	Caffeinates   []ProcessEntry `json:"caffeinates"`
 }
 
+func newEmptyReport() StatusReport {
+	return StatusReport{
+		AgyDaemons:    []ProcessEntry{},
+		AgySessions:   []ProcessEntry{},
+		CursorWorkers: []ProcessEntry{},
+		Caffeinates:   []ProcessEntry{},
+	}
+}
+
 func (r StatusReport) HasAny() bool {
 	return len(r.AgyDaemons) > 0 ||
 		len(r.AgySessions) > 0 ||
@@ -40,12 +49,10 @@ func main() {
 	failIfActive := flag.Bool("fail-if-active", false, "Exit 1 when active processes are found")
 	flag.Parse()
 
-	out, err := exec.Command("ps", "-axo", "pid=,etime=,args=").Output()
-	if err != nil || len(out) == 0 {
-		return
+	report := newEmptyReport()
+	if out, err := exec.Command("ps", "-axo", "pid=,etime=,args=").Output(); err == nil && len(out) > 0 {
+		report = ParseProcessList(string(out), os.Getpid())
 	}
-
-	report := ParseProcessList(string(out), os.Getpid())
 
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
@@ -70,7 +77,7 @@ func isStdoutTerminal() bool {
 }
 
 func ParseProcessList(psOutput string, selfPID int) StatusReport {
-	var report StatusReport
+	report := newEmptyReport()
 
 	for _, rawLine := range strings.Split(psOutput, "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -92,7 +99,7 @@ func ParseProcessList(psOutput string, selfPID int) StatusReport {
 			continue
 		}
 		args = strings.TrimSpace(args)
-		if args == "" || strings.Contains(args, "check-agy-status") {
+		if args == "" || isHelperBinary(args) {
 			continue
 		}
 
@@ -104,15 +111,16 @@ func ParseProcessList(psOutput string, selfPID int) StatusReport {
 				PID:     pid,
 				Elapsed: etime,
 				Command: args,
+				Kind:    classifyCaffeinate(exeArgs),
 			})
 			continue
 		}
 
-		if isCursorWorker(base, exeArgs) {
+		if displayCmd, ok := parseCursorWorker(base, exeArgs); ok {
 			report.CursorWorkers = append(report.CursorWorkers, ProcessEntry{
 				PID:     pid,
 				Elapsed: etime,
-				Command: shortenCommand(base, exeArgs),
+				Command: displayCmd,
 			})
 			continue
 		}
@@ -138,22 +146,104 @@ func ParseProcessList(psOutput string, selfPID int) StatusReport {
 			continue
 		}
 
-		kind := "local session"
-		if strings.Contains(exeArgs, "--remote-control") {
-			kind = "--remote-control session"
-		} else if strings.Contains(exeArgs, "--remote-agent") {
-			kind = "--remote-agent (cloud) TUI"
-		}
-
 		report.AgySessions = append(report.AgySessions, ProcessEntry{
 			PID:     pid,
 			Elapsed: etime,
 			Command: shortenCommand(base, exeArgs),
-			Kind:    kind,
+			Kind:    classifyAgySession(exeArgs),
 		})
 	}
 
 	return report
+}
+
+func isHelperBinary(args string) bool {
+	exe, _ := splitExecutableAndArgs(args)
+	base := filepath.Base(exe)
+	return base == "check-agy-status" || base == "agy-remote-help" || base == "cursor-worker-help"
+}
+
+func classifyCaffeinate(exeArgs string) string {
+	fields := strings.Fields(exeArgs)
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
+		if f == "-t" || f == "-w" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(f, "-") {
+			continue
+		}
+		return "wrapping " + filepath.Base(f)
+	}
+	return "standalone"
+}
+
+func classifyAgySession(exeArgs string) string {
+	fields := strings.Fields(exeArgs)
+	if firstPositional(fields) == "acp" {
+		return "acp server"
+	}
+	if firstPositional(fields) == "mic-serve" {
+		return "mic-serve"
+	}
+	if hasFlag(fields, "--remote-control") {
+		return "--remote-control session"
+	}
+	if hasFlag(fields, "--remote-agent") {
+		return "--remote-agent (cloud) TUI"
+	}
+	if hasFlag(fields, "-p") || hasFlag(fields, "--print") || hasFlag(fields, "--prompt") {
+		return "print mode"
+	}
+	return "local session"
+}
+
+func firstPositional(fields []string) string {
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
+		if !strings.HasPrefix(f, "-") {
+			return f
+		}
+		if strings.Contains(f, "=") {
+			continue
+		}
+		switch f {
+		case "--add-dir", "--agent", "--conversation", "-r", "--resume", "--effort",
+			"--input-format", "--json-schema", "--log-file", "--mode", "--model",
+			"--output-format", "-p", "--print", "--print-timeout", "--project",
+			"--prompt", "-i", "--prompt-interactive", "--settings":
+			i++
+		}
+	}
+	return ""
+}
+
+func hasFlag(fields []string, target string) bool {
+	prefix := target + "="
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
+		if f == "--" {
+			return false
+		}
+		if f == target || strings.HasPrefix(f, prefix) {
+			return true
+		}
+		if !strings.HasPrefix(f, "-") {
+			return false
+		}
+		if strings.Contains(f, "=") {
+			continue
+		}
+		switch f {
+		case "--add-dir", "--agent", "--conversation", "-r", "--resume", "--effort",
+			"--input-format", "--json-schema", "--log-file", "--mode", "--model",
+			"--output-format", "-p", "--print", "--print-timeout", "--project",
+			"--prompt", "-i", "--prompt-interactive", "--settings":
+			i++
+		}
+	}
+	return false
 }
 
 func cutField(s string) (field, rest string, ok bool) {
@@ -183,20 +273,91 @@ func shortenCommand(base, rest string) string {
 	return base + " " + rest
 }
 
-func isCursorWorker(base, exeArgs string) bool {
-	if base != "cursor-agent" && base != "agent" {
-		return false
-	}
+// parseCursorWorker detects running Cursor/Grok self-hosted workers, including
+// Homebrew's bash wrapper which execs node with argv[0]=cursor-agent and
+// prepends node flags + .../index.js before "worker".
+func parseCursorWorker(base, exeArgs string) (string, bool) {
 	fields := strings.Fields(exeArgs)
-	if len(fields) == 0 || fields[0] != "worker" {
-		return false
+	if len(fields) == 0 {
+		return "", false
 	}
-	for _, f := range fields[1:] {
-		if f == "--help" || f == "-h" || f == "debug" {
-			return false
+
+	idx := 0
+	displayBin := base
+	switch base {
+	case "cursor-agent", "agent":
+		idx = skipWrapperAndGlobalArgs(fields)
+	case "node":
+		scriptIdx := findCursorIndexJS(fields)
+		if scriptIdx == -1 {
+			return "", false
+		}
+		displayBin = "cursor-agent"
+		idx = skipCursorGlobalFlags(fields, scriptIdx+1)
+	default:
+		return "", false
+	}
+
+	if idx >= len(fields) || fields[idx] != "worker" {
+		return "", false
+	}
+
+	workerArgs := fields[idx+1:]
+	hasAction := false
+	for _, f := range workerArgs {
+		switch f {
+		case "--help", "-h", "help", "debug":
+			return "", false
+		case "start", "controller":
+			hasAction = true
 		}
 	}
-	return true
+	if !hasAction {
+		return "", false
+	}
+
+	return displayBin + " " + strings.Join(fields[idx:], " "), true
+}
+
+func skipWrapperAndGlobalArgs(fields []string) int {
+	if scriptIdx := findCursorIndexJS(fields); scriptIdx != -1 {
+		return skipCursorGlobalFlags(fields, scriptIdx+1)
+	}
+	return skipCursorGlobalFlags(fields, 0)
+}
+
+func findCursorIndexJS(fields []string) int {
+	for i, f := range fields {
+		if strings.HasPrefix(f, "-") {
+			continue
+		}
+		if strings.HasSuffix(f, "/index.js") && (strings.Contains(f, "cursor-cli") || strings.Contains(f, "cursor-agent")) {
+			return i
+		}
+		break
+	}
+	return -1
+}
+
+func skipCursorGlobalFlags(fields []string, start int) int {
+	i := start
+	for i < len(fields) {
+		f := fields[i]
+		if !strings.HasPrefix(f, "-") {
+			break
+		}
+		if strings.Contains(f, "=") {
+			i++
+			continue
+		}
+		switch f {
+		case "--api-key", "-H", "--header", "-e", "--endpoint", "--workspace", "--add-dir", "--plugin-dir", "--model", "--mode", "--sandbox", "--output-format":
+			i += 2
+		default:
+			i++
+		}
+	}
+	return i
 }
 
 func isAgyCLI(exe, base string) bool {
@@ -225,15 +386,22 @@ func hasSubcommand(exeArgs, sub1, sub2 string) bool {
 
 func isShortLivedAgyQuery(exeArgs string) bool {
 	fields := strings.Fields(exeArgs)
-	for i, f := range fields {
-		switch f {
-		case "--help", "-h", "--version", "-v", "usage", "models", "help":
-			return true
-		case "remote-control":
-			if i+1 < len(fields) && (fields[i+1] == "status" || fields[i+1] == "stop") {
-				return true
+	if hasFlag(fields, "--help") || hasFlag(fields, "-h") || hasFlag(fields, "--version") || hasFlag(fields, "-v") {
+		return true
+	}
+	sub := firstPositional(fields)
+	switch sub {
+	case "usage", "models", "help", "version", "changelog", "agent", "agents",
+		"conversations", "plugin", "plugins", "mcp", "login", "logout", "update", "install":
+		return true
+	case "remote-control":
+		for i := 0; i+1 < len(fields); i++ {
+			if fields[i] == "remote-control" {
+				next := fields[i+1]
+				return next == "start" || next == "status" || next == "stop" || next == "--help" || next == "-h"
 			}
 		}
+		return true
 	}
 	return false
 }
@@ -284,7 +452,11 @@ func RenderReport(w io.Writer, report StatusReport, color bool) {
 
 	if len(report.Caffeinates) > 0 {
 		for _, e := range report.Caffeinates {
-			fmt.Fprintf(w, "  • PID %d (up %s): %s\n", e.PID, e.Elapsed, e.Command)
+			if e.Kind != "" {
+				fmt.Fprintf(w, "  • PID %d (up %s) [%s]: %s\n", e.PID, e.Elapsed, e.Kind, e.Command)
+			} else {
+				fmt.Fprintf(w, "  • PID %d (up %s): %s\n", e.PID, e.Elapsed, e.Command)
+			}
 		}
 		fmt.Fprintf(w, "    %s→ Let Mac sleep normally again (Ctrl+C in tab, or):%s %skill %s%s\n", dim, reset, cyan, joinPIDs(report.Caffeinates), reset)
 	}

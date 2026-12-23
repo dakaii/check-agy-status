@@ -5,9 +5,9 @@ Fast, zero-dependency Go CLI for macOS/Linux shell startup (`.zshrc`) that warns
 ## What it detects
 
 - **Antigravity Remote Control daemon** (`agy remote-control serve`) → prints `agy remote-control stop`
-- **Interactive Antigravity CLI sessions** (`agy`, `--remote-control`, `--remote-agent`) → prints `kill <PID...>` (ignores the `Antigravity.app` desktop GUI)
-- **Cursor self-hosted machine workers** (`cursor-agent worker start`) → prints `kill <PID...>`
-- **macOS `caffeinate` processes** → prints `kill <PID...>`
+- **Antigravity CLI sessions** (`agy`, `--remote-control`, `--remote-agent`, `acp`, `mic-serve`, `-p`/`--print`) → prints `kill <PID...>` (ignores `Antigravity.app` GUI and short-lived queries)
+- **Cursor / Grok Build self-hosted machine workers** (`cursor-agent worker ... start`, including Homebrew's Node wrapper process) → prints `kill <PID...>`
+- **macOS `caffeinate` processes** (labeled `standalone` vs `wrapping <cmd>`) → prints `kill <PID...>`
 
 Produces **zero output** when nothing is running.
 
@@ -30,6 +30,6 @@ fi
 ## Flags
 
 - `--no-color` — disable ANSI colors (also respects `NO_COLOR`)
-- `--json` — output detected processes as JSON
+- `--json` — output detected processes as JSON (always emits `[]` arrays, never `null`)
 - `--quiet` — suppress text output
 - `--fail-if-active` — exit with status `1` when any tracked process is running
